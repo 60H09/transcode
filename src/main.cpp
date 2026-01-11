@@ -9,22 +9,9 @@
 #include "video.h"
 #include "fs.h"
 #include "httplib.h"
+#include "worker.h"
 
 using namespace std;
-
-bool insert_file_and_proccess(Database& db, const string& title , const string& hash, const string& original_path, const string& status){
-    std::string outDir = std::string(PROCESSED_DIR) + "/" + title;
-    db.insert_file(title, hash, original_path,outDir.c_str());
-    bool processed_video_status = process_video(original_path, outDir);
-    if(processed_video_status) {
-        db.update_video_status(original_path, "PROCESSED");
-    }
-    else{
-        db.update_video_status(original_path, "FAILED");
-        return false;
-    }
-    return true;
-}
 
 string to_json(const std::vector<VideoMeta>& videos) {
     std::string json = "[";
@@ -43,11 +30,11 @@ string to_json(const std::vector<VideoMeta>& videos) {
 int main() {
     //init 
     //create directories
-    createDirectory(ORIGINALS_DIR);
-    createDirectory(PROCESSED_DIR);
-    createDirectory(DB_DIR);
-    Database database(DB_PATH);
-    
+        createDirectory(ORIGINALS_DIR);
+        createDirectory(PROCESSED_DIR);
+        createDirectory(DB_DIR);
+        Database database(DB_PATH);
+        
 
     //Open (or create) database file
     if (database.create_db() != 0) {
@@ -55,14 +42,15 @@ int main() {
         return -1;
     }
 
-    //process stuff in ORIGINALS_DIR
+    //add stuff to DB
     for (auto& file : std::filesystem::directory_iterator(ORIGINALS_DIR)) {
         string filePath = file.path().string();
         //display only mp3 files
         if (file.path().extension() == ".mp4") {
             string hash = compute_sha256(filePath);
             if(!database.file_exists_by_hash(hash)) {
-                bool insert_status = insert_file_and_proccess(database, file.path().filename().string(), hash, filePath, "UPLOADED");
+                std::string outDir = std::string(PROCESSED_DIR) + "/" + file.path().filename().string();
+                bool insert_status = database.insert_file(file.path().filename().string(), hash, filePath ,outDir);
                 if(!insert_status) {
                     cerr << "[INIT] Failed to insert file into DB: " << filePath << endl;
                     continue;
@@ -88,12 +76,29 @@ int main() {
     httplib::Server svr;
 
     svr.Get("/api/videos", [&](const httplib::Request&, httplib::Response& res) {
-    auto videos = database.get_processed_videos();
-    std::string json = to_json(videos);
-    res.set_header("Access-Control-Allow-Origin", "*");
-    res.set_content(json, "application/json");
+        auto videos = database.get_processed_videos();
+        std::string json = to_json(videos);
+        res.set_header("Access-Control-Allow-Origin", "*");
+        res.set_content(json, "application/json");
     });
     svr.set_mount_point("/processed", "./processed");
-    svr.listen("0.0.0.0", 8000);
+    thread server_thread([&]() {
+        cout << "[SERVER] Listening on port 8000\n";
+        svr.listen("0.0.0.0", 8000);
+    });
+
+    const int WORKER_COUNT = 2;   // tune later
+    vector<thread> workers;
+
+    for (int i = 0; i < WORKER_COUNT; ++i) {
+        workers.emplace_back([]() {
+            Database worker_db(DB_PATH);   
+            encoder_worker(worker_db);
+        });
+    }
+    server_thread.join();
+    for (auto& w : workers)
+        w.join();
+
     return 0;
 }

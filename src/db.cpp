@@ -3,7 +3,8 @@
 #include "hash.h"
 #include <sqlite3.h>
 #include <iostream>
-
+#include "video.h"
+#include <iostream>
 
 using namespace std;
 
@@ -97,7 +98,7 @@ bool Database::insert_file(const string& title , const string& hash, const strin
     sqlite3_bind_text(stmt, 2, hash.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt, 3, original_path.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt, 4, outDir.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(stmt, 5, "PROCESSING", -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 5, "UPLOADED", -1, SQLITE_TRANSIENT);
     int rc = sqlite3_step(stmt);
     if (rc != SQLITE_DONE) {
         std::cerr << "Insert failed: "<< sqlite3_errmsg(db_) << "\n";
@@ -129,4 +130,55 @@ vector<VideoMeta> Database::get_processed_videos(){
 
     sqlite3_finalize(stmt);
     return videos;
+}
+
+std::optional<VideoJob> Database::get_one_uploaded_video() {
+    if (!db_) return std::nullopt;
+
+    char* err = nullptr;
+
+    // 1️⃣ Begin transaction
+    if (sqlite3_exec(db_, "BEGIN IMMEDIATE;", nullptr, nullptr, &err) != SQLITE_OK) {
+        sqlite3_free(err);
+        return std::nullopt;
+    }
+
+    // 2️⃣ Prepare UPDATE ... RETURNING
+    const char* sql =
+        "UPDATE videos "
+        "SET status = 'PROCESSING' "
+        "WHERE id = ("
+        "  SELECT id FROM videos "
+        "  WHERE status = 'UPLOADED' "
+        "  LIMIT 1"
+        ") "
+        "RETURNING id, title, original_path, playlist_path;";
+
+    sqlite3_stmt* stmt = nullptr;
+
+    if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) {
+        sqlite3_exec(db_, "ROLLBACK;", nullptr, nullptr, nullptr);
+        return std::nullopt;
+    }
+
+    VideoJob job;
+
+    if (sqlite3_step(stmt) != SQLITE_ROW) {
+        sqlite3_finalize(stmt);
+        sqlite3_exec(db_, "COMMIT;", nullptr, nullptr, nullptr);
+        return std::nullopt;
+    }
+
+    // 3️⃣ Extract row
+    job.id = sqlite3_column_int(stmt, 0);
+    job.title = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 1));
+    job.original_path = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 2));
+    job.output_dir = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 3));
+
+    sqlite3_finalize(stmt);
+
+    // 4️⃣ Commit
+    sqlite3_exec(db_, "COMMIT;", nullptr, nullptr, nullptr);
+
+    return job;
 }
